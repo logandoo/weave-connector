@@ -13,3 +13,4 @@ tests/evidence/daemon-state/
 tests/evidence/state/
 
 tests/evidence/
+tests/gate_result.json

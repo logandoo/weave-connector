@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import hmac
 import json
 import os
@@ -17,17 +18,46 @@ import secrets
 import stat
 import sys
 import time
+from contextlib import suppress
 
 from .config import load_settings, resolve_config_path, state_dir
-from .session import Manager
+from .session import CURRENT_CLIENT, CURRENT_CLIENT_KEY, Manager
+
+
+def _config_identity() -> str:
+    """Stable namespace for the daemon that serves one config file. Two agents
+    in the same project share it; a different config path gets its own daemon,
+    so profiles are never resolved against another config's definitions.
+    realpath+expanduser resolve symlinks (`/tmp` vs `/private/tmp`); normcase
+    handles case-insensitive filesystems."""
+    p = os.path.normcase(os.path.realpath(os.path.expanduser(resolve_config_path())))
+    return hashlib.sha256(p.encode()).hexdigest()[:16]
+
+
+# macOS/BSD cap an AF_UNIX path at 104 bytes in sockaddr_un (Linux: 108). A longer
+# path fails at connect time, which used to look like "the daemon is down".
+AF_UNIX_PATH_LIMIT = 104
+
+
+def _checked_sock(sp: str) -> str:
+    n = len(os.fsencode(sp))
+    if n > AF_UNIX_PATH_LIMIT:
+        raise ValueError(
+            f"daemon socket path is {n} bytes, over the {AF_UNIX_PATH_LIMIT}-byte AF_UNIX "
+            f"limit: {sp!r} — shorten WEAVE_CONNECTOR_STATE_DIR or WEAVE_CONNECTOR_DAEMON_SOCK")
+    return sp
 
 
 def sock_path() -> str:
-    return os.environ.get("WEAVE_CONNECTOR_DAEMON_SOCK") or os.path.join(state_dir(), "daemon.sock")
+    override = os.environ.get("WEAVE_CONNECTOR_DAEMON_SOCK")
+    if override:
+        return _checked_sock(override)
+    return _checked_sock(
+        os.path.join(state_dir(), "daemons", _config_identity(), "daemon.sock"))
 
 
 def token_path() -> str:
-    return os.path.join(os.path.dirname(sock_path()), "daemon.token")
+    return os.path.join(os.path.dirname(sock_path()) or ".", "daemon.token")
 
 
 def _encode(v):
@@ -69,14 +99,25 @@ class Daemon:
         self._token = self._load_or_create_token()
         self._server = None
         self._stopping = asyncio.Event()
+        # live control connections: client_id -> writer (registered via "hello")
+        # client_id -> set of live control connections. A set (not a single
+        # writer) keeps the documented shared WEAVE_CONNECTOR_CLIENT case
+        # correct: the id dies only when its LAST control connection closes.
+        self._clients: dict[str, set[asyncio.StreamWriter]] = {}
 
     @staticmethod
     def _load_or_create_token() -> str:
         tp = token_path()
-        os.makedirs(os.path.dirname(tp), exist_ok=True)
+        d = os.path.dirname(tp) or "."
+        os.makedirs(d, exist_ok=True)
+        # Only harden a directory we own (under the state dir). An explicit
+        # WEAVE_CONNECTOR_DAEMON_SOCK may point into a shared project dir —
+        # chmod 0700 there would silently break other users' access.
         try:
-            os.chmod(os.path.dirname(tp), 0o700)
-        except OSError:
+            root = os.path.realpath(state_dir())
+            if os.path.commonpath([os.path.realpath(d), root]) == root:
+                os.chmod(d, 0o700)
+        except (OSError, ValueError):
             pass
         tok = secrets.token_hex(32)
         flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
@@ -94,7 +135,24 @@ class Daemon:
             os.close(fd)
         return tok
 
+    def _register_client(self, client_id: str, client_key: str, writer):
+        # Refcount control connections per id: the documented shared
+        # WEAVE_CONNECTOR_CLIENT case has several live processes with one id;
+        # the id is dead only when the last of them disconnects.
+        self._clients.setdefault(client_id, set()).add(writer)
+        self.manager.register_client(client_id, client_key)
+
+    def _unregister_client(self, client_id: str, writer):
+        writers = self._clients.get(client_id)
+        if writers is None:
+            return
+        writers.discard(writer)
+        if not writers:
+            self._clients.pop(client_id, None)
+            self.manager.client_gone(client_id)
+
     async def handle(self, reader, writer):
+        control_clients: set[str] = set()
         try:
             while True:
                 line = await reader.readline()
@@ -112,36 +170,63 @@ class Daemon:
                     await writer.drain()
                     continue
                 method = req.get("method", "")
+                if method == "hello":
+                    cid = str(req.get("client") or "")
+                    if not cid:
+                        resp = {"id": rid, "ok": False, "error": "hello requires client"}
+                    else:
+                        self._register_client(cid, str(req.get("client_key") or ""), writer)
+                        control_clients.add(cid)
+                        resp = {"id": rid, "ok": True,
+                                "result": {"registered": True, "client": cid}}
+                    writer.write(json.dumps(resp).encode() + b"\n")
+                    await writer.drain()
+                    continue
                 args = _decode(req.get("args", {}))
-                if method not in ALLOWED_METHODS:
+                cid = str(req.get("client") or "")
+                if not cid and method != "ping":
+                    # A clientless request would map to CURRENT_CLIENT=None,
+                    # i.e. full access to every session. Only the liveness ping
+                    # is allowed without an identity.
+                    resp = {"id": rid, "ok": False, "error": "client identity required"}
+                elif method not in ALLOWED_METHODS:
                     resp = {"id": rid, "ok": False, "error": f"method not allowed: {method}"}
                 else:
-                    self.manager.reload_if_changed()
+                    tok = CURRENT_CLIENT.set(cid or None)
+                    ktok = CURRENT_CLIENT_KEY.set(req.get("client_key") or None)
                     try:
-                        if method == "ping":
-                            result = {"pong": True}
-                        elif method == "daemon_status":
-                            result = {"daemon": True, "pid": os.getpid(),
-                                      "sessions": len(self.manager.sessions)}
-                        elif method == "daemon_stop":
-                            result = {"stopped": True}
-                            writer.write(json.dumps({"id": rid, "ok": True, "result": _encode(result)}).encode() + b"\n")
-                            await writer.drain()
-                            self._stopping.set()
-                            break
-                        else:
-                            fn = getattr(self.manager, method)
-                            result = fn(**args)
-                            if asyncio.iscoroutine(result):
-                                result = await result
-                        resp = {"id": rid, "ok": True, "result": _encode(result)}
-                    except Exception as exc:
-                        from .config import scrub_text
                         self.manager.reload_if_changed()
-                        resp = {"id": rid, "ok": False, "error": scrub_text(str(exc))}
+                        try:
+                            if method == "ping":
+                                result = {"pong": True}
+                            elif method == "daemon_status":
+                                result = {"daemon": True, "pid": os.getpid(),
+                                          "sessions": len(self.manager.sessions),
+                                          "clients": len(self._clients)}
+                            elif method == "daemon_stop":
+                                result = {"stopped": True}
+                                writer.write(json.dumps({"id": rid, "ok": True, "result": _encode(result)}).encode() + b"\n")
+                                await writer.drain()
+                                self._stopping.set()
+                                break
+                            else:
+                                fn = getattr(self.manager, method)
+                                result = fn(**args)
+                                if asyncio.iscoroutine(result):
+                                    result = await result
+                            resp = {"id": rid, "ok": True, "result": _encode(result)}
+                        except Exception as exc:
+                            from .config import scrub_text
+                            self.manager.reload_if_changed()
+                            resp = {"id": rid, "ok": False, "error": scrub_text(str(exc))}
+                    finally:
+                        CURRENT_CLIENT.reset(tok)
+                        CURRENT_CLIENT_KEY.reset(ktok)
                 writer.write(json.dumps(resp).encode() + b"\n")
                 await writer.drain()
         finally:
+            for cid in control_clients:
+                self._unregister_client(cid, writer)
             writer.close()
             try:
                 await writer.wait_closed()
@@ -150,9 +235,9 @@ class Daemon:
 
     async def run(self):
         sp = sock_path()
-        os.makedirs(os.path.dirname(sp), exist_ok=True)
+        os.makedirs(os.path.dirname(sp) or ".", exist_ok=True)
         import fcntl
-        lock_fd = os.open(os.path.join(os.path.dirname(sp), "daemon.lock"),
+        lock_fd = os.open(os.path.join(os.path.dirname(sp) or ".", "daemon.lock"),
                           os.O_WRONLY | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
         try:
             fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -179,11 +264,41 @@ class Daemon:
 
 class DaemonClient:
     """One connection per call: calls run concurrently across tool invocations
-    (a shared stream would serialize — and could deadlock signal-behind-exec)."""
+    (a shared stream would serialize — and could deadlock signal-behind-exec).
+    A separate long-lived control connection registers this client's identity so
+    the daemon can scope sessions per client and detect when it dies."""
 
-    def __init__(self, sock: str, token: str):
+    def __init__(self, sock: str, token: str, client_id: str = "", client_key: str = ""):
         self._sock = sock
         self._token = token
+        self._client_id = client_id
+        self._client_key = client_key
+        self._control_writer = None
+        self._control_task = None
+
+    async def register(self):
+        reader, writer = await asyncio.open_unix_connection(self._sock, limit=16 * 1024 * 1024)
+        req = {"id": 0, "token": self._token, "method": "hello",
+               "client": self._client_id, "client_key": self._client_key, "args": {}}
+        writer.write(json.dumps(req).encode() + b"\n")
+        await writer.drain()
+        line = await asyncio.wait_for(reader.readline(), timeout=5)
+        resp = json.loads(line) if line else {}
+        if not resp.get("ok"):
+            writer.close()
+            with suppress(Exception):
+                await writer.wait_closed()
+            raise ConnectionError(f"daemon registration failed: "
+                                  f"{resp.get('error', 'no response')}")
+        self._control_writer = writer
+        self._control_task = asyncio.create_task(self._drain(reader))
+
+    async def _drain(self, reader):
+        try:
+            while await reader.readline():
+                pass
+        except Exception:
+            pass
 
     async def call(self, method: str, **args):
         try:
@@ -191,7 +306,9 @@ class DaemonClient:
         except (OSError, ConnectionError) as exc:
             raise ConnectionError(f"daemon unavailable: {exc}") from exc
         try:
-            req = {"id": 1, "token": self._token, "method": method, "args": _encode(args)}
+            req = {"id": 1, "token": self._token, "method": method,
+                   "client": self._client_id, "client_key": self._client_key,
+                   "args": _encode(args)}
             writer.write(json.dumps(req).encode() + b"\n")
             await writer.drain()
             line = await asyncio.wait_for(reader.readline(), timeout=600)
@@ -213,7 +330,16 @@ class DaemonClient:
         return _decode(resp.get("result"))
 
     async def close(self):
-        pass
+        if self._control_task is not None:
+            self._control_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await self._control_task
+            self._control_task = None
+        if self._control_writer is not None:
+            self._control_writer.close()
+            with suppress(Exception):
+                await self._control_writer.wait_closed()
+            self._control_writer = None
 
 
 class RemoteManager:
@@ -254,15 +380,23 @@ def _read_token() -> str:
         os.close(fd)
 
 
-async def ensure_daemon() -> DaemonClient:
+async def _registered_client(sp: str, client_id: str, client_key: str) -> DaemonClient:
+    c = DaemonClient(sp, _read_token(), client_id, client_key)
+    if client_id:
+        await c.register()
+    return c
+
+
+async def ensure_daemon(client_id: str = "", client_key: str = "") -> DaemonClient:
     """Return a client to the resident daemon, auto-spawning one if absent.
-    A flock on daemon.lock makes spawn single-instance."""
+    A flock on daemon.lock makes spawn single-instance. When client_id is
+    given, a control connection registers it so sessions are scoped per client."""
     sp = sock_path()
     if await daemon_ping():
-        return DaemonClient(sp, _read_token())
-    os.makedirs(os.path.dirname(sp), exist_ok=True)
+        return await _registered_client(sp, client_id, client_key)
+    os.makedirs(os.path.dirname(sp) or ".", exist_ok=True)
     import fcntl
-    lock_fd = os.open(os.path.join(os.path.dirname(sp), "daemon.lock"),
+    lock_fd = os.open(os.path.join(os.path.dirname(sp) or ".", "daemon.lock"),
                       os.O_WRONLY | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
     try:
         fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -279,7 +413,7 @@ async def ensure_daemon() -> DaemonClient:
     for _ in range(50):
         await asyncio.sleep(0.1)
         if await daemon_ping():
-            return DaemonClient(sp, _read_token())
+            return await _registered_client(sp, client_id, client_key)
     raise RuntimeError(f"daemon did not start (sock={sp})")
 
 

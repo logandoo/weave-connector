@@ -3,7 +3,9 @@ from __future__ import annotations
 import asyncio
 import base64
 import functools
+import hashlib
 import os
+import secrets
 import sys
 
 from mcp.server.fastmcp import FastMCP
@@ -14,22 +16,48 @@ mcp = FastMCP("weave-connector")
 
 _backend = None
 _backend_mode = None
+_backend_note = ""   # why the daemon was refused, when it was (never silent)
+
+
+def _client_identity() -> tuple[str, str]:
+    """(client_id, client_key) for daemon session ownership.
+
+    client_id is unique per MCP server process unless WEAVE_CONNECTOR_CLIENT is
+    set (then it is stable, so that agent's sessions survive restarts and are
+    shared only by processes using the same value). client_key identifies the
+    config identity; a restarted process with the same key adopts the orphaned
+    sessions of dead clients from the same config."""
+    explicit = os.environ.get("WEAVE_CONNECTOR_CLIENT", "").strip()
+    if explicit:
+        return explicit, explicit
+    key = "cfg:" + hashlib.sha256(
+        os.path.normcase(os.path.realpath(
+            os.path.expanduser(resolve_config_path()))).encode()).hexdigest()[:16]
+    return secrets.token_hex(16), key
+
+
+CLIENT_ID, CLIENT_KEY = _client_identity()
 
 
 async def get_backend():
     """Local Manager, or a daemon proxy when WEAVE_CONNECTOR_DAEMON != off
-    (sessions then survive MCP client restarts)."""
-    global _backend, _backend_mode
+    (sessions then survive MCP client restarts). A refused daemon is reported
+    through ssh_daemon_status — never silently downgraded."""
+    global _backend, _backend_mode, _backend_note
     mode = os.environ.get("WEAVE_CONNECTOR_DAEMON", "on").lower()
     if _backend is None or _backend_mode != mode:
         if mode == "off":
             _backend = _make_local()
+            _backend_note = ""
         else:
             try:
                 from .daemon import RemoteManager, ensure_daemon
-                _backend = RemoteManager(await ensure_daemon())
-            except Exception:
+                _backend = RemoteManager(await ensure_daemon(CLIENT_ID, CLIENT_KEY))
+                _backend_note = ""
+            except Exception as exc:
                 _backend = _make_local()
+                _backend_note = scrub_text(
+                    f"{type(exc).__name__}: {exc}")[:300]
         _backend_mode = mode
     return _backend
 
@@ -87,7 +115,8 @@ async def ssh_connect(profile: str = "") -> dict:
 @mcp.tool(annotations={"destructiveHint": True})
 @safe
 async def ssh_disconnect(profile: str = "") -> dict:
-    """Close the persistent connection for a profile and all of its shell sessions."""
+    """Close YOUR shell sessions and forwards on a profile. The SSH connection
+    is kept while another live MCP client still uses it."""
     return await _call("disconnect", name=profile or None)
 
 
@@ -179,9 +208,11 @@ async def ssh_shell_resize(session_id: str, cols: int, rows: int) -> dict:
 
 @mcp.tool(annotations={"readOnlyHint": True})
 @safe
-async def ssh_shell_list() -> dict:
-    """List all persistent shell sessions with state, idle time, and cursor position."""
-    return await _call("session_list")
+async def ssh_shell_list(all: bool = False) -> dict:
+    """List persistent shell sessions owned by THIS MCP client (state, idle time,
+    cursor). Other agents' sessions are hidden; all=True shows every client's
+    sessions with owned_by_you/orphaned flags."""
+    return await _call("session_list", all=all)
 
 
 @mcp.tool(annotations={"readOnlyHint": True})
@@ -214,9 +245,9 @@ async def ssh_forward_open(profile: str = "", local_port: int = 0, remote_host: 
 
 @mcp.tool(annotations={"readOnlyHint": True})
 @safe
-async def ssh_forward_list() -> dict:
-    """List active port forwards."""
-    return await _call("forward_list")
+async def ssh_forward_list(all: bool = False) -> dict:
+    """List this client's active port forwards (all=True includes other clients')."""
+    return await _call("forward_list", all=all)
 
 
 @mcp.tool()
@@ -294,20 +325,23 @@ async def ssh_status() -> dict:
 @mcp.tool(annotations={"readOnlyHint": True})
 @safe
 async def ssh_daemon_status() -> dict:
-    """Resident daemon status (sessions survive MCP client restarts when daemon is on)."""
+    """Resident daemon status (sessions survive MCP client restarts when daemon is on).
+    When the daemon was refused, `reason` says why and sessions are in-process only."""
     mode = os.environ.get("WEAVE_CONNECTOR_DAEMON", "on").lower()
     if mode == "off":
-        return {"daemon": False, "mode": "in-process"}
+        return {"daemon": False, "mode": "in-process", "reason": "WEAVE_CONNECTOR_DAEMON=off"}
     b = await get_backend()
     if hasattr(b, "_client"):
         return await _call("daemon_status")
-    return {"daemon": False, "mode": "in-process"}
+    return {"daemon": False, "mode": "in-process",
+            "reason": _backend_note or "daemon unavailable"}
 
 
 @mcp.tool(annotations={"destructiveHint": True})
 @safe
 async def ssh_daemon_stop() -> dict:
-    """Stop the resident daemon (all sessions and connections are closed)."""
+    """Stop the resident daemon. WARNING: this closes EVERY client's sessions and
+    connections for this config, not just yours — confirm with the user first."""
     b = await get_backend()
     if not hasattr(b, "_client"):
         return {"stopped": False, "note": "no daemon (in-process mode)"}

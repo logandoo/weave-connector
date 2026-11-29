@@ -120,11 +120,49 @@ blocked/confirmed run is audited.
 
 ## Daemon & durability
 
-Sessions live in a resident daemon (`~/.weave-connector/daemon.sock`,
-auto-spawned). Killing/restarting the MCP client does NOT lose shells,
-cursors, or forwards — `ssh_shell_list` in the new session shows them alive.
-Set `WEAVE_CONNECTOR_DAEMON=off` for in-process mode. State (audit, session
-specs) lives in `~/.weave-connector/` (or `$WEAVE_CONNECTOR_STATE_DIR`).
+Sessions live in a resident daemon (`~/.weave-connector/daemons/<config-hash>/daemon.sock`,
+auto-spawned; one daemon per config file). Killing/restarting the MCP client
+does NOT lose shells, cursors, or forwards — `ssh_shell_list` in the new
+session shows them alive. Set `WEAVE_CONNECTOR_DAEMON=off` for in-process
+mode. State (audit, session specs) lives in `~/.weave-connector/` (or
+`$WEAVE_CONNECTOR_STATE_DIR`).
+
+### Multi-agent isolation (several agents, one daemon)
+
+Every MCP client process owns the sessions it opens:
+
+- `ssh_shell_list` / `ssh_status` show **your** sessions only; `all: true`
+  shows every client's sessions with `owned_by_you` / `orphaned` flags.
+- `ssh_shell_exec` / `read` / `write` / `close` / `transcript` on another
+  client's `session_id` fail with "belongs to another client" — never drive
+  a session you did not open.
+- `ssh_shell_open(name=X)` reuses a name only if **you** own it. A name held
+  by another live client (or bound to another profile) is refused, even when
+  the profile is omitted — this is what prevents "agent C wanted host D but
+  got agent A's host B".
+- `ssh_disconnect` closes only your sessions/forwards; the SSH connection
+  stays up while another live client still uses that profile.
+- Sessions and forwards survive your MCP process exiting. A new process with
+  the same config adopts the dead client's orphans at startup **when no other
+  same-config client is live**. With concurrent peers the owner is ambiguous,
+  so reclaim your session explicitly by name + profile:
+  `ssh_shell_open(profile=<p>, name=<your-name>)` — it adopts the orphan
+  instead of refusing. Unnamed sessions are reclaimed only in the no-peer case.
+- Same config = same trust domain: any process using the same config can
+  adopt a dead client's named session. For strict per-agent identity (and
+  restart durability even with peers), set `WEAVE_CONNECTOR_CLIENT=<name>` in
+  that MCP server's env. Different values = isolated; same value = one shared
+  namespace (the id dies only when its last process exits).
+- Daemon sockets are namespaced by the resolved config path (symlinks
+  resolved): a different `WEAVE_CONNECTOR_CONFIG` gets its own daemon, so
+  profiles are never resolved against another project's config. Use an
+  absolute config path if the MCP server's cwd may vary.
+- The daemon rejects session-scoped RPCs without a client identity; only the
+  liveness ping is clientless. `ssh_daemon_stop` affects EVERY client for the
+  config — confirm with the user first.
+- Upgrading from a pre-2026-11-29 build: the old global daemon
+  (`~/.weave-connector/daemon.sock`) is no longer reached; its sessions are
+  stranded until that process exits. Restart the MCP client after upgrading.
 Private keys can live in the vault too: `key_ref = "vault:<name>"`,
 enroll with `kind="key"`, `source="file:<pem path>"` (confirm-gated).
 Credentials live in `~/.weave-connector/secrets.json` (0600) — the login
@@ -133,9 +171,11 @@ keychain is NEVER touched by default (no password prompts, ever).
 ## Named sessions & jump hosts
 
 - `ssh_shell_open(name="deploy-api")` labels a session: calling it again with
-  the same name REUSES the session (idempotent). Use names for multi-step
-  work so a restarted conversation can find its place; `sessions.json` keeps
-  recovery hints (profile/cwd/env keys — never secrets).
+  the same name REUSES the session (idempotent) **only if you own it**. A name
+  held by another live client, or bound to another profile, is refused — never
+  silently returns another agent's host. Use names for multi-step work so a
+  restarted conversation can find its place; `sessions.json` keeps recovery
+  hints (profile/cwd/env keys — never secrets).
 - ProxyJump: profile field `jump = "<other-profile>"` tunnels the connection
   through that profile's connection (its credentials/vault refs apply).
   Unknown jump profile → fail-closed.

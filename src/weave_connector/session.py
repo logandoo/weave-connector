@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import os
 import re
 import secrets
@@ -30,6 +31,13 @@ SIGNAL_BYTES = {
 MAX_SESSIONS = 32
 REJECT_TAIL = ("\\", "&", "|", "&&", "||")
 
+# Per-request client identity (daemon mode). None = local/in-process Manager,
+# which has no cross-client peers and therefore full access.
+CURRENT_CLIENT: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "weave_client", default=None)
+CURRENT_CLIENT_KEY: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "weave_client_key", default=None)
+
 
 def strip_ansi(data: bytes) -> bytes:
     return ANSI_RE.sub(b"", data)
@@ -41,10 +49,14 @@ def _marker_re(nonce: str) -> re.Pattern[bytes]:
 
 class ShellSession:
     def __init__(self, profile: Profile, conn: asyncssh.SSHClientConnection, proc,
-                 cols: int, rows: int, max_buffer: int, name: str = ""):
+                 cols: int, rows: int, max_buffer: int, name: str = "",
+                 owner: str = "", client_key: str = ""):
         self.id = uuid.uuid4().hex[:12]
         self.name = name
         self.profile = profile
+        # Owning MCP client (daemon mode). "" = legacy/local session.
+        self.owner = owner
+        self.client_key = client_key
         self.conn = conn
         self.proc = proc
         self.cols = cols
@@ -388,6 +400,12 @@ class Manager:
         self._name_reservations: set[str] = set()
         self._locks: dict[str, asyncio.Lock] = {}
         self._reaper: asyncio.Task | None = None
+        # Multi-agent isolation: live MCP client ids and per-profile connection
+        # ownership. Sessions carry their owner; connections are shared only
+        # while at least one live client still uses them.
+        self.live_clients: set[str] = set()
+        self.live_client_keys: dict[str, str] = {}
+        self._conn_owners: dict[str, set[str]] = {}
 
     def _mtime(self):
         try:
@@ -419,6 +437,105 @@ class Manager:
                 if time.time() - s.last_active > idle:
                     with suppress(Exception):
                         await self.close_session(sid)
+
+    # ---- multi-agent ownership -------------------------------------------------
+    def _can_access(self, s: ShellSession) -> bool:
+        """A session is visible/usable only to the client that owns it. Local
+        in-process managers (CURRENT_CLIENT None) see everything. A dead
+        client's session is adopted at registration (when no same-config peer
+        is live) or explicitly by name+profile, never silently shared."""
+        cur = CURRENT_CLIENT.get()
+        return cur is None or s.owner == cur
+
+    def _can_access_forward(self, f: dict) -> bool:
+        cur = CURRENT_CLIENT.get()
+        return cur is None or f.get("owner") == cur
+
+    def _can_close_forward(self, f: dict) -> bool:
+        cur = CURRENT_CLIENT.get()
+        if cur is None or f.get("owner") == cur:
+            return True
+        return (f.get("owner") not in self.live_clients
+                and f.get("client_key") == CURRENT_CLIENT_KEY.get())
+
+    def _own_profile(self, client_id: str | None, profile: Profile | None) -> None:
+        """Record connection ownership for a profile and its whole jump chain."""
+        if client_id is None or profile is None:
+            return
+        self._conn_owners.setdefault(profile.name, set()).add(client_id)
+        seen: set[str] = set()
+        cur = profile
+        while cur is not None and cur.jump and cur.jump not in seen:
+            seen.add(cur.jump)
+            self._conn_owners.setdefault(cur.jump, set()).add(client_id)
+            cur = self.settings.profiles.get(cur.jump)
+
+    def _is_jump_for_live(self, profile_name: str) -> bool:
+        """True when another connection in the pool tunnels through this profile
+        (closing it would kill that outer connection's sessions)."""
+        for name in self.connections:
+            if name == profile_name:
+                continue
+            seen: set[str] = set()
+            cur = self.settings.profiles.get(name)
+            while cur is not None and cur.jump and cur.jump not in seen:
+                if cur.jump == profile_name:
+                    return True
+                seen.add(cur.jump)
+                cur = self.settings.profiles.get(cur.jump)
+        return False
+
+    def register_client(self, client_id: str, client_key: str) -> int:
+        """Register a live client. Orphans are adopted only when no OTHER live
+        client shares this config identity — with concurrent peers the owner is
+        ambiguous, so a session is reclaimed explicitly by name+profile instead
+        (never handed to an unrelated agent)."""
+        peers = [cid for cid in self.live_clients
+                 if cid != client_id and self.live_client_keys.get(cid) == client_key]
+        self.live_clients.add(client_id)
+        self.live_client_keys[client_id] = client_key
+        if peers:
+            return 0
+        return self.adopt_orphans(client_id, client_key)
+
+    def adopt_orphans(self, client_id: str, client_key: str) -> int:
+        """Claim sessions/forwards left behind by dead clients of the same config
+        identity. Live clients are never adopted (their owner is still live)."""
+        adopted = 0
+        for s in self.sessions.values():
+            if s.owner and s.owner not in self.live_clients and s.client_key == client_key:
+                s.owner = client_id
+                s.client_key = client_key
+                self._own_profile(client_id, s.profile)
+                adopted += 1
+        for f in self.forwards.values():
+            if (f.get("owner") and f["owner"] not in self.live_clients
+                    and f.get("client_key") == client_key):
+                f["owner"] = client_id
+                f["client_key"] = client_key
+                self._own_profile(client_id, self.settings.profiles.get(f["profile"]))
+                adopted += 1
+        return adopted
+
+    def client_gone(self, client_id: str) -> None:
+        """Drop a dead client's connection ownership. Sessions/forwards stay
+        (orphaned) for a restarted client to adopt; a connection is closed only
+        when nothing (session, forward, jump tunnel) still depends on it."""
+        self.live_client_keys.pop(client_id, None)
+        self.live_clients.discard(client_id)
+        for prof, owners in list(self._conn_owners.items()):
+            owners.discard(client_id)
+            if owners:
+                continue
+            if any(s.profile.name == prof for s in self.sessions.values()):
+                continue
+            if any(f["profile"] == prof for f in self.forwards.values()):
+                continue
+            if self._is_jump_for_live(prof):
+                continue
+            conn = self.connections.pop(prof, None)
+            if conn is not None:
+                conn.close()
 
     def get_profile(self, name: str | None) -> Profile:
         name = name or self.settings.default_profile
@@ -526,30 +643,49 @@ class Manager:
                 conn = await asyncssh.connect(**kwargs)
                 self.connections[p.name] = conn
                 self._conn_ident[p.name] = ident
+        cur = CURRENT_CLIENT.get()
+        if cur is not None:
+            self._conn_owners.setdefault(p.name, set()).add(cur)
         return {
             "profile": p.name,
             "host": p.host,
             "port": p.port,
             "username": p.username,
-            "sessions": [s.id for s in self.sessions.values() if s.profile.name == p.name],
+            "sessions": [s.id for s in self.sessions.values()
+                         if s.profile.name == p.name and self._can_access(s)],
         }
 
     async def disconnect(self, name: str | None) -> dict:
         p = self.get_profile(name)
+        cur = CURRENT_CLIENT.get()
+        closed: list[str] = []
         for sid, s in list(self.sessions.items()):
-            if s.profile.name == p.name:
+            if s.profile.name == p.name and self._can_access(s):
                 await self.close_session(sid)
+                closed.append(sid)
         for fid, f in list(self.forwards.items()):
-            if f["profile"] == p.name:
+            if f["profile"] == p.name and self._can_access_forward(f):
                 self.forwards.pop(fid, None)
                 with suppress(Exception):
                     f["listener"].close()
+        owners = self._conn_owners.get(p.name, set())
+        if cur is not None:
+            owners.discard(cur)
+        else:
+            owners.clear()
+        remaining = sum(1 for s in self.sessions.values() if s.profile.name == p.name)
+        if (remaining or owners
+                or any(f["profile"] == p.name for f in self.forwards.values())
+                or self._is_jump_for_live(p.name)):
+            return {"disconnected": p.name, "closed_sessions": closed,
+                    "note": "connection kept: other clients still use this profile",
+                    "remaining_sessions": remaining}
         conn = self.connections.pop(p.name, None)
         if conn:
             conn.close()
             with suppress(Exception):
                 await conn.wait_closed()
-        return {"disconnected": p.name}
+        return {"disconnected": p.name, "closed_sessions": closed}
 
     async def open_shell(self, name: str | None, cwd: str | None, env: dict | None,
                          cols: int, rows: int, term: str, session_name: str = "",
@@ -557,30 +693,60 @@ class Manager:
         for k in (env or {}):
             if not ENV_KEY_RE.match(k):
                 raise ValueError(f"invalid env var name {k!r}")
+        # Reuse is only ever allowed for a session the caller owns (or may adopt
+        # after a restart). An omitted profile must never silently inherit a
+        # session bound to another host or another live client.
         if session_name:
             matches = [s for s in self.sessions.values()
                        if s.name == session_name and s.alive]
             if matches:
                 s = matches[0]
-                if name:  # explicit profile must match the binding
-                    requested_profile = self.get_profile(name).name
-                    if s.profile.name != requested_profile:
-                        raise ValueError(f"session name {session_name!r} is bound to "
-                                         f"profile {s.profile.name!r}, not {requested_profile!r}")
+                requested = self.get_profile(name) if name is not None else None
+                if not self._can_access(s):
+                    # Explicit named restart: reclaim an orphan of a dead client
+                    # with the same config identity, but only when the caller
+                    # names the exact profile (never an implicit cross-host reuse).
+                    cur = CURRENT_CLIENT.get()
+                    key = CURRENT_CLIENT_KEY.get()
+                    adoptable = (cur is not None
+                                 and s.owner not in self.live_clients
+                                 and s.client_key == key
+                                 and requested is not None
+                                 and s.profile.name == requested.name)
+                    if adoptable:
+                        s.owner = cur
+                        s.client_key = key or s.client_key
+                        self._own_profile(cur, s.profile)
+                    else:
+                        raise ValueError(
+                            f"session name {session_name!r} is in use by another "
+                            f"client (profile {s.profile.name!r}); pick a different "
+                            f"name or set WEAVE_CONNECTOR_CLIENT")
+                if requested is not None and s.profile.name != requested.name:
+                    raise ValueError(f"session name {session_name!r} is bound to "
+                                     f"profile {s.profile.name!r}, not {requested.name!r}")
                 ignored = [k for k, v in (("cwd", cwd), ("env", env),
                                           ("cols", cols != 120), ("rows", rows != 40),
                                           ("term", term != "xterm-256color")) if v]
                 return {"session_id": s.id, "name": s.name, "profile": s.profile.name,
                         "cursor": s.total, "size": f"{s.cols}x{s.rows}",
                         "reused": True, "ignored_params": ignored}
-        await self.connect(name)
         p = self.get_profile(name)
+        await self.connect(name)
         for dsid, ds in list(self.sessions.items()):
             if not ds.alive:
                 self.sessions.pop(dsid, None)
                 self._name_reservations.discard(ds.name)
-        if len(self.sessions) >= MAX_SESSIONS:
-            raise ValueError(f"session cap {MAX_SESSIONS} reached")
+        mine = sum(1 for s in self.sessions.values() if self._can_access(s))
+        if mine >= MAX_SESSIONS:
+            raise ValueError(f"session cap {MAX_SESSIONS} reached for this client")
+        if len(self.sessions) >= MAX_SESSIONS * 4:
+            orphans = [s for s in self.sessions.values()
+                       if s.owner and s.owner not in self.live_clients]
+            if orphans:
+                await self.close_session(min(orphans, key=lambda s: s.last_active).id)
+            else:
+                raise ValueError(f"global session cap {MAX_SESSIONS * 4} reached")
         if session_name:
             if session_name in self._name_reservations:
                 raise ValueError(f"session name {session_name!r} is being created concurrently")
@@ -598,7 +764,8 @@ class Manager:
         proc = await conn.create_process(
             term_type=term, term_size=(cols, rows), encoding=None)
         s = ShellSession(p, conn, proc, cols, rows, self.settings.max_buffer_bytes,
-                         name=session_name)
+                         name=session_name, owner=CURRENT_CLIENT.get() or "",
+                         client_key=CURRENT_CLIENT_KEY.get() or "")
         s.record = record
         self.sessions[s.id] = s
         self._persist_session_spec(s, cwd, env)
@@ -672,23 +839,30 @@ class Manager:
         self.forwards[fid] = {"forward_id": fid, "listener": listener,
                               "profile": p.name, "host": p.host,
                               "local": f"{local_host}:{bound_port}",
-                              "remote": f"{remote_host}:{remote_port}"}
+                              "remote": f"{remote_host}:{remote_port}",
+                              "owner": CURRENT_CLIENT.get() or "",
+                              "client_key": CURRENT_CLIENT_KEY.get() or ""}
         audit_event({"event": "forward_open", "local": f"{local_host}:{bound_port}",
                      "remote": f"{remote_host}:{remote_port}",
                      "profile": p.name, "host": p.host})
         return {"forward_id": fid, "local_port": bound_port,
                 "local_host": local_host, "remote": f"{remote_host}:{remote_port}"}
 
-    def forward_list(self) -> dict:
+    def forward_list(self, all: bool = False) -> dict:
         return {"forwards": [{"forward_id": f["forward_id"], "profile": f["profile"],
                               "local": f["local"], "remote": f["remote"]}
-                             for f in self.forwards.values()]}
+                             for f in self.forwards.values()
+                             if all or self._can_access_forward(f)]}
 
     async def forward_close(self, forward_id: str) -> dict:
+        f = self.forwards.get(forward_id)
+        if f is not None and not self._can_close_forward(f):
+            return {"error": f"forward_id {forward_id!r} belongs to another client"}
         f = self.forwards.pop(forward_id, None)
         if f is None:
-            return {"error": f"unknown forward_id {forward_id!r}",
-                    "active": sorted(self.forwards)}
+            active = sorted(fid for fid, x in self.forwards.items()
+                            if self._can_close_forward(x))
+            return {"error": f"unknown forward_id {forward_id!r}", "active": active}
         try:
             f["listener"].close()
             await f["listener"].wait_closed()
@@ -807,7 +981,17 @@ class Manager:
     def get_session(self, sid: str) -> ShellSession:
         s = self.sessions.get(sid)
         if s is None:
-            raise ValueError(f"unknown session_id {sid!r}; active: {sorted(self.sessions)}")
+            visible = sorted(k for k, v in self.sessions.items() if self._can_access(v))
+            raise ValueError(f"unknown session_id {sid!r}; active: {visible}")
+        if not self._can_access(s):
+            if s.owner and s.owner not in self.live_clients:
+                raise ValueError(f"session_id {sid!r} is owned by a disconnected client "
+                                 f"(profile {s.profile.name!r}); a new process with the "
+                                 f"same config can adopt it by name, or set "
+                                 f"WEAVE_CONNECTOR_CLIENT")
+            raise ValueError(f"session_id {sid!r} belongs to another client "
+                             f"(profile {s.profile.name!r}); use ssh_shell_list(all=True) "
+                             f"to inspect, or set WEAVE_CONNECTOR_CLIENT")
         return s
 
     async def close_session(self, sid: str) -> dict:
@@ -939,10 +1123,19 @@ class Manager:
         return {**r, "session_id": session_id}
 
     async def session_close(self, session_id: str) -> dict:
+        self.get_session(session_id)   # ownership check before closing
         return await self.close_session(session_id)
 
-    def session_list(self) -> dict:
-        return {"sessions": [s.info() for s in self.sessions.values()]}
+    def session_list(self, all: bool = False) -> dict:
+        out = []
+        for s in self.sessions.values():
+            if not all and not self._can_access(s):
+                continue
+            info = s.info()
+            info["owned_by_you"] = self._can_access(s)
+            info["orphaned"] = bool(s.owner) and s.owner not in self.live_clients
+            out.append(info)
+        return {"sessions": out, "visible": len(out), "total": len(self.sessions)}
 
     def session_transcript(self, session_id: str, max_bytes: int = 65536) -> dict:
         s = self.get_session(session_id)
@@ -959,7 +1152,8 @@ class Manager:
             "config_found": self.config_found,
             "warnings": list(self.settings.warnings),
             "connections": {n: {"closed": c.is_closed()} for n, c in self.connections.items()},
-            "sessions": [s.info() for s in self.sessions.values()],
+            "sessions": [s.info() for s in self.sessions.values() if self._can_access(s)],
+            "sessions_total": len(self.sessions),
             "profiles": [p.public_dict() for p in self.settings.profiles.values()],
             "default_profile": self.settings.default_profile,
             "idle_timeout_sec": self.settings.idle_timeout_sec,

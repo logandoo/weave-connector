@@ -46,3 +46,27 @@
 44. (change-wave 8) The whole suite performs zero keychain operations (no `security` CLI, no keyring) — no login-password prompts are possible.
 45. (change-wave 8) All prior criteria stay green (regression).
 
+
+## Task (2026-10-17): S1 diagnosis — Qwen3.8-Flash-Next(395) loops on weave-connector_ssh_status (answer-only, no code change)
+
+46. The diagnosis names a falsifiable root-cause attribution (model-side / weave-connector-side / both) with on-disk evidence, not a vibe guess.
+47. It answers "is it weave-connector's problem?" explicitly: functional-bug yes/no + the list of weave-connector-side amplifiers if any.
+48. It delivers a prioritized, executable fix list (for a later C2 wave) — each item naming the file/line or config it changes.
+
+## Task (2026-11-29): multi-agent connection/session isolation (daemon ownership)
+
+49. Concurrent MCP clients never silently reuse or mutate each other's shell sessions: a session opened by client A is absent from client B's `ssh_shell_list`, and B's `ssh_shell_exec`/`ssh_shell_close` on A's `session_id` fails with a clear error.
+50. A named session cannot be reused across profiles or across live clients: `ssh_shell_open(name=X)` with a different profile, or with the profile omitted when no default is configured, fails instead of returning the other host's/client's session.
+51. `ssh_disconnect` by one client does not close another live client's sessions on the same profile; the SSH connection is kept while another client still uses it.
+52. Session durability across MCP restarts is preserved: after the owning MCP process exits, a new process using the same config can list and use the surviving session (orphan adoption).
+53. Daemon sockets are namespaced per config file: two different `WEAVE_CONNECTOR_CONFIG` paths resolve to different daemon sockets, so profiles from one config are never resolved against another config's daemon.
+54. All prior criteria stay green (regression).
+
+## Task (2026-11-29): release docs — CHANGELOG, README sync, public copy push
+
+55. `CHANGELOG.md` exists in both trees, documents 0.2.0 (multi-agent isolation) plus the 0.1.0 feature baseline, and is linked from both READMEs.
+56. The public copy carries the same multi-agent isolation code/tests/docs as the private repo — every synced path is byte-identical.
+57. The public copy is identifier-free: no LAN/public hostnames, no IPs, no `/Users/...` paths, no credential values (secret scan + grep sweep clean).
+58. The public copy's own suite passes end-to-end (resolver + risk + e2e + daemon) through its `script/linux/run_tests.sh`.
+59. `pyproject.toml` version is `0.2.0` in both trees and matches the CHANGELOG top entry.
+60. The public repo is pushed to `origin/main` on GitHub with tag `v0.2.0`, and both working trees are clean afterwards.

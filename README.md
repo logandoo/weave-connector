@@ -8,6 +8,8 @@ enter the LLM context and never touch the login keychain** (zero password prompt
 Built with Python: [FastMCP](https://github.com/modelcontextprotocol/python-sdk) (stdio) +
 [asyncssh](https://github.com/pyca/asyncssh). No native deps, no sshpass.
 
+Release history: [CHANGELOG.md](CHANGELOG.md) · current version `0.2.0`
+
 ## Why
 
 Agents operating on remote servers usually re-dial SSH per command (`sshpass -p … ssh host "cmd"`)
@@ -29,7 +31,8 @@ weave-connector inverts this: **connect once, keep a real terminal, work on it**
 | Host keys | `host_fingerprint` pinning verified **pre-auth** (fail-closed) |
 | Files | SFTP list/read/write/upload/download (write-class gated; download no-clobber by default) |
 | Network | Local port forwards (`-L`, independent tool = permission-gateable) · ProxyJump via `jump = "<profile>"` |
-| Durability | Resident **daemon** (`daemon.sock`): sessions survive MCP client restarts; named sessions for idempotent reuse; opt-in scrubbed transcripts |
+| Durability | Resident **daemon** (per-config socket): sessions and forwards survive MCP client restarts; named sessions for idempotent reuse; opt-in scrubbed transcripts |
+| Multi-agent | Per-client session ownership: concurrent agents sharing one daemon cannot list, drive, reuse-by-name or disconnect each other's shells; orphans are re-adopted only by the same config (explicitly by name+profile when a peer is live) |
 | Audit | `audit.jsonl` (0600): ref uses, blocked/confirmed commands, SFTP ops, enrolls — names/paths, never values |
 
 ## Architecture
@@ -128,6 +131,26 @@ sequenceDiagram
 3. **At use**: password/private key handed straight to asyncssh — never in tool arguments or config plaintext (config holds the *ref*).
 4. **At egress**: every output path (exec/read/transcript/SFTP/error text) passes the scrub engine, which tolerates PTY line-wrap noise and split read-windows so fragments can't leak across cursor reads.
 
+### Multi-agent isolation (one daemon, several agents)
+
+Agents routinely run in parallel against different hosts, and every MCP client process
+shares the resident daemon. Ownership is enforced per client (`src/weave_connector/daemon.py`
+registers a control connection with a client id + config-scoped key):
+
+| Situation | Behaviour |
+|---|---|
+| `ssh_shell_list` / `ssh_status` | your sessions only; `all=true` shows others, flagged `owned_by_you` / `orphaned` |
+| another client's `session_id` | exec/read/write/close/transcript fail with "belongs to another client" |
+| `ssh_shell_open(name=…)` | reused only if you own it **and** the profile matches; an omitted profile never inherits another client's host |
+| `ssh_disconnect` | closes your sessions/forwards; the connection (and jump tunnel) stays while another client or adopted session needs it |
+| your process exits | sessions/forwards are adopted by the next process of the same config — or reclaimed explicitly with `ssh_shell_open(profile=…, name=…)` when a peer is still live |
+| two configs | separate daemon sockets (`~/.weave-connector/daemons/<config-hash>/daemon.sock`), so profiles never cross projects |
+
+`WEAVE_CONNECTOR_CLIENT=<name>` pins one identity across restarts (same value = one shared
+namespace, reference-counted; different values = isolated). Residual trust: a *same-config*
+process is a peer, not an adversary — same-uid access to the daemon token is out of scope,
+as with the vault.
+
 ## Quick start
 
 ```bash
@@ -171,6 +194,7 @@ named sessions, long-running pattern).
 | Host-key integrity | fingerprint pin verified at KEX, pre-auth, fail-closed; `~/.ssh/known_hosts` otherwise |
 | Destructive discipline | risk-tier gate + `confirm` + audit; kernel-level stop-signal for agents in the skill |
 | Auditability | name/path-only `audit.jsonl`, 0600, `O_NOFOLLOW` |
+| Agent isolation | per-client session ownership; named reuse refused across clients/profiles; clientless session RPCs rejected |
 | **Not** a sandbox | it raises the bar for the *model/LLM/logs* threat. A process already running as your user can read the vault (that's the trust boundary it operates under). |
 
 Honest residuals (see `memory/review_minors_backlog.md`): transformed-secret defensive
@@ -189,6 +213,7 @@ src/weave_connector/
 tests/          acceptance-driven suites (real asyncssh SSHD + PTY + SFTP + jump + daemon)
 script/         script-only lifecycle: build/start/stop/restart/run_tests
 docs in *.html  FLOW_DESIGN · BACKEND_DESIGN · DATABASE_DESIGN
+CHANGELOG.md    release history (0.1.0 · 0.2.0)
 memory/         engineering memory (pitfall logs from real review rounds)
 ```
 
@@ -201,7 +226,8 @@ bash script/linux/run_tests.sh
 Real crypto, real SSH, real PTY: the suite stands up a **real asyncssh SSH server** on
 `127.0.0.1` (password + public-key auth, SFTP subsystem, direct-tcpip for forwards/jumps),
 drives the MCP server over a **real stdio MCP client**, and proves session survival across
-daemon/client restarts. ~125 checks, zero keychain operations.
+daemon/client restarts, and two live MCP clients fighting over one daemon cannot touch
+each other's shells. 160 checks, zero keychain operations.
 
 ## Design credits / prior art
 

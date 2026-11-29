@@ -11,3 +11,4 @@
 - [fix_p1_p2_wave.md](fix_p1_p2_wave.md) — forwards/ProxyJump/named sessions/enroll/annotations ⏳
 - [fix_backlog_sweep.md](fix_backlog_sweep.md) — daemon + key vault + transcripts; backlog EMPTY ⏳
 - [fix_vault_store.md](fix_vault_store.md) — vault file store replaces keychain (zero prompts!) ⏳
+- [fix_multi_agent_isolation.md](fix_multi_agent_isolation.md) — per-client session ownership + profile guard + per-config daemon socket; restart orphan adoption ✅

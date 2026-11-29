@@ -21,7 +21,7 @@ project (no UI).</p>
 <tr><td>ssh_shell_read</td><td>session_id, cursor, wait_ms, max_bytes</td><td>output, cursor, data_loss, alive, pending_exec</td></tr>
 <tr><td>ssh_shell_signal</td><td>session_id, signal</td><td>sent | error + known[]</td></tr>
 <tr><td>ssh_shell_resize</td><td>session_id, cols, rows</td><td>size</td></tr>
-<tr><td>ssh_shell_list</td><td>—</td><td>sessions[info]</td></tr>
+<tr><td>ssh_shell_list</td><td>all?</td><td>sessions[info + owned_by_you/orphaned] (own client by default)</td></tr>
 <tr><td>ssh_shell_close</td><td>session_id</td><td>closed</td></tr>
 <tr><td>ssh_status</td><td>—</td><td>connections, sessions, profiles</td></tr>
 </table>
@@ -31,6 +31,22 @@ project (no UI).</p>
 <li>Resident daemon owns connections/sessions (unix socket JSON-line RPC, token 0600);
 the MCP server is a thin client with auto-spawn — sessions survive client restarts.
 Flat Manager method surface is the single local/remote seam. WEAVE_CONNECTOR_DAEMON=off → in-process.</li>
+<li><b>Multi-agent isolation.</b> Socket path is namespaced per config file
+(<code>~/.weave-connector/daemons/&lt;sha256(abs config path)[:16]&gt;/daemon.sock</code>), so a
+second config never resolves profiles against the first config's daemon. Each MCP
+client registers a control connection (<code>hello</code>) with <code>client_id</code>
+(unique per process, or <code>WEAVE_CONNECTOR_CLIENT</code>) and <code>client_key</code>
+(explicit env or config hash). Sessions record owner; list/status/exec/close/transcript
+and named-session reuse are scoped to the owner. On client death its sessions/forwards
+are orphaned; a new client with the same <code>client_key</code> adopts them at
+registration only when no other same-config client is live. With concurrent peers the
+owner is ambiguous, so an orphan is reclaimed explicitly by name+profile
+(<code>ssh_shell_open(profile=…, name=…)</code>) — never handed to an unrelated agent.
+<code>disconnect</code> closes only the caller's sessions/forwards and keeps the
+connection (and jump tunnel) while another live client or an adopted session depends
+on it. Same config = same trust domain; <code>WEAVE_CONNECTOR_CLIENT</code> pins a
+strict per-agent identity. Session-scoped RPCs without a client identity are rejected
+(only the liveness ping is clientless).</li>
 <li>key_ref = "vault:NAME" holds a PEM private key (enroll kind="key", source="file:&lt;path&gt;", confirm-gated).</li>
 <li>record=true on ssh_shell_open keeps a scrubbed transcript (ssh_shell_transcript).</li>
 <li>State dir: $WEAVE_CONNECTOR_STATE_DIR or ~/.weave-connector (0700) — audit.jsonl + sessions.json.</li>
@@ -62,6 +78,7 @@ discouraged — prefer <code>password_ref</code>.</li>
 <li>exit_code is produced only by the sentinel marker <code>__WC_EXIT_&lt;n&gt;__</code>; markers are stripped from returned output.</li>
 <li>cursors are absolute, monotonically increasing per session; buffer cap per <code>max_buffer_bytes</code>.</li>
 <li>≤1 pending exec per session; ≤32 sessions total; signals map to control bytes (interrupt=\x03, eof=\x04, suspend=\x1a, quit=\x1c) plus terminate/kill.</li>
+<li>a session is addressable only by its owning MCP client; list/status/exec/close/transcript and named-session reuse are owner-scoped (orphans are re-owned at registration, never silently shared).</li>
 <li>secrets never leave config.toml: tool outputs carry public profile fields only.</li>
 </ul>
 
@@ -72,6 +89,7 @@ stdio); unknown session/profile ids list the valid ids; dead connections reconne
 
 <h2>Testing</h2>
 <p>tests/test_e2e.py: real MCP stdio client → server subprocess → real asyncssh SSH server
-(127.0.0.1:10022) → real PTY + bash (setsid+TIOCSCTTY). 30 checks mapped to
-tests/acceptance.md; evidence in tests/evidence/.</p>
+(127.0.0.1:10022) → real PTY + bash (setsid+TIOCSCTTY). 51 e2e checks + 20
+daemon checks (two live MCP clients) mapped to tests/acceptance.md; evidence in
+tests/evidence/.</p>
 </body></html>
