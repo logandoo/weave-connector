@@ -198,7 +198,12 @@ named sessions, long-running pattern).
 | **Not** a sandbox | it raises the bar for the *model/LLM/logs* threat. A process already running as your user can read the vault (that's the trust boundary it operates under). |
 
 Honest residuals (see `memory/review_minors_backlog.md`): transformed-secret defensive
-scrub limits, per-call daemon RPC line budget, same-uid trust boundary.
+scrub limits, per-call daemon RPC line budget, same-uid trust boundary. The vault is per machine, not per
+project (one `~/.weave-connector/secrets.json`, flat key names), so `vault:<name>` resolves the
+same value from every config on that machine — set `WEAVE_CONNECTOR_STATE_DIR` per project to
+isolate them. And `accept_unknown_host = true` skips host-key verification entirely: with
+password auth that hands your credential to whoever answers for that IP, so pin
+`host_fingerprint` instead.
 
 ## Repository layout
 
