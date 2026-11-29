@@ -52,13 +52,20 @@ sessions; `ssh_disconnect` killed other agents' sessions.
   `WEAVE_CONNECTOR_CLIENT` for strict per-agent identity.
 
 ## Pitfall found by the public-copy run (v0.2.0)
-AF_UNIX paths are capped at **104 bytes on macOS/BSD**. The namespaced socket
+AF_UNIX paths are capped at **104 bytes on macOS/BSD** and the string is NUL-terminated, so
+**103 is the longest bindable path** (Linux: 107). The namespaced socket
 (`<state>/daemons/<16hex>/daemon.sock`) exceeded it in the deeper public copy, and every
 call silently fell back to a per-process in-process Manager — the daemon suite "passed"
 while daemon durability was gone. Now: `sock_path()` raises with the byte count, and
 `ssh_daemon_status` returns `{"daemon": false, "mode": "in-process", "reason": …}`.
-Keep test/daemon state dirs short (the suite uses `/tmp/wc-daemon-<uid>-<pid>`; macOS
-`$TMPDIR` is already ~50 deep, so `tempfile.gettempdir()` is NOT short enough).
+Keep test/daemon state dirs short (the suite uses `tempfile.mkdtemp(prefix="wc-daemon-",
+dir="/tmp")` — 0700 and unpredictable; macOS `$TMPDIR` is already ~50 deep, so
+`tempfile.gettempdir()` is NOT short enough).
+
+⛔ Never hardcode a platform limit into an assertion: the first boundary test asserted that
+`limit+1` fails to bind, which is true only on macOS/BSD and would break the released suite
+on Linux. Probe the OS maximum (`while binds(n+1): n += 1`) and assert `limit <= os_max`,
+gating the platform-specific half on `sys.platform`.
 
 ## Operational notes
 - The old global daemon (pre-fix) at `~/.weave-connector/daemon.sock` is no
