@@ -34,9 +34,11 @@ def _config_identity() -> str:
     return hashlib.sha256(p.encode()).hexdigest()[:16]
 
 
-# macOS/BSD cap an AF_UNIX path at 104 bytes in sockaddr_un (Linux: 108). A longer
-# path fails at connect time, which used to look like "the daemon is down".
-AF_UNIX_PATH_LIMIT = 104
+# sockaddr_un::sun_path is 104 bytes on macOS/BSD (108 on Linux) and the string
+# must be NUL-terminated, so 103 is the longest bindable path there — measured,
+# not assumed: a 104-byte bind raises "AF_UNIX path too long". A too-long path
+# used to look like "the daemon is down" and silently degraded every call.
+AF_UNIX_PATH_LIMIT = 103
 
 
 def _checked_sock(sp: str) -> str:

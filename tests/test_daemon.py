@@ -361,7 +361,7 @@ async def main() -> int:
     os.environ["WEAVE_CONNECTOR_DAEMON_SOCK"] = os.path.join(STATE, "d" * 120, "daemon.sock")
     try:
         wc_daemon.sock_path()
-        check("af_unix_path_guard", False, "no error for a >104-byte path")
+        check("af_unix_path_guard", False, "no error for an over-limit path")
     except ValueError as exc:
         check("af_unix_path_guard", "AF_UNIX" in str(exc), str(exc)[:140])
     finally:
@@ -369,6 +369,30 @@ async def main() -> int:
             os.environ.pop("WEAVE_CONNECTOR_DAEMON_SOCK", None)
         else:
             os.environ["WEAVE_CONNECTOR_DAEMON_SOCK"] = saved_sock
+
+    # the guard's constant must match what the OS actually binds (measured, not assumed)
+    import socket as _sock
+    probe_dir = os.path.join(STATE, "probe")
+    os.makedirs(probe_dir, exist_ok=True)
+    probe_res = {}
+    for _n in (wc_daemon.AF_UNIX_PATH_LIMIT, wc_daemon.AF_UNIX_PATH_LIMIT + 1):
+        _path = (probe_dir + "/" + "p" * max(0, _n - len(probe_dir) - 6) + ".sock")[:_n]
+        _s = _sock.socket(_sock.AF_UNIX, _sock.SOCK_STREAM)
+        try:
+            _s.bind(_path)
+            probe_res[_n] = True
+        except OSError:
+            probe_res[_n] = False
+        finally:
+            _s.close()
+            try:
+                os.unlink(_path)
+            except OSError:
+                pass
+    check("af_unix_limit_matches_os",
+          probe_res.get(wc_daemon.AF_UNIX_PATH_LIMIT) is True
+          and probe_res.get(wc_daemon.AF_UNIX_PATH_LIMIT + 1) is False,
+          f"limit={wc_daemon.AF_UNIX_PATH_LIMIT} bind_results={probe_res}")
 
     # a refused daemon must be REPORTED to the agent, not silently degraded
     bad_env = daemon_env()

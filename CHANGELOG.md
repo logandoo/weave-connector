@@ -6,7 +6,11 @@ All notable changes to weave-connector are documented here. The format follows
 
 ## [Unreleased]
 
-_Nothing staged._
+### Fixed
+
+- The AF_UNIX guard now uses the measured bindable maximum (103 bytes on macOS/BSD, not the
+  nominal 104 — a 104-byte `bind()` fails), and a test binds both sides of the boundary so the
+  constant cannot drift from what the OS actually accepts.
 
 ## [0.2.0] — 2026-11-29
 
@@ -63,8 +67,8 @@ for host D and silently ends up driving agent A's shell on host B.
   hashed to different daemon namespaces, splitting sessions across daemons.
 - A relative `WEAVE_CONNECTOR_DAEMON_SOCK` with no directory component crashed the daemon
   at startup, silently dropping clients into in-process mode.
-- A daemon socket path over the AF_UNIX limit (104 bytes on macOS/BSD — reachable when the
-  repo or `WEAVE_CONNECTOR_STATE_DIR` sits deep in the filesystem) made every call fall back
+- A daemon socket path over the AF_UNIX limit (reachable when the repo or
+  `WEAVE_CONNECTOR_STATE_DIR` sits deep in the filesystem) made every call fall back
   to in-process mode with no signal; the path is now validated with an actionable error and
   the refusal is reported by `ssh_daemon_status`.
 
