@@ -396,27 +396,51 @@ async def ensure_daemon(client_id: str = "", client_key: str = "") -> DaemonClie
     sp = sock_path()
     if await daemon_ping():
         return await _registered_client(sp, client_id, client_key)
-    os.makedirs(os.path.dirname(sp) or ".", exist_ok=True)
+    d = os.path.dirname(sp) or "."
+    os.makedirs(d, exist_ok=True)
     import fcntl
-    lock_fd = os.open(os.path.join(os.path.dirname(sp) or ".", "daemon.lock"),
+    lock_fd = os.open(os.path.join(d, "daemon.lock"),
                       os.O_WRONLY | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
     try:
         fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         can_spawn = True
     except OSError:
         can_spawn = False  # another client (or the daemon) is already on it
+    start_log = os.path.join(d, "daemon-start.log")
     if can_spawn:
-        await asyncio.create_subprocess_exec(
-            sys.executable, "-m", "weave_connector.daemon",
-            stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
-            start_new_session=True)
+        # A child that dies at startup (import error, EADDRINUSE, EACCES, bad
+        # config) must not be guessed at by the parent: keep its stderr.
+        fh = None
+        try:
+            fh = os.open(start_log, os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+                         | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        except OSError:
+            fh = None
+        try:
+            await asyncio.create_subprocess_exec(
+                sys.executable, "-m", "weave_connector.daemon",
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=fh if fh is not None else asyncio.subprocess.DEVNULL,
+                start_new_session=True)
+        finally:
+            if fh is not None:
+                os.close(fh)
         fcntl.flock(lock_fd, fcntl.LOCK_UN)
     os.close(lock_fd)
     for _ in range(50):
         await asyncio.sleep(0.1)
         if await daemon_ping():
             return await _registered_client(sp, client_id, client_key)
-    raise RuntimeError(f"daemon did not start (sock={sp})")
+    tail = ""
+    try:
+        with open(start_log, "rb") as f:
+            data = f.read()
+        tail = data[-400:].decode(errors="replace").strip()
+    except OSError:
+        pass
+    from .config import scrub_text
+    raise RuntimeError(f"daemon did not start (sock={sp})"
+                       + (f" — child stderr: {scrub_text(tail)}" if tail else ""))
 
 
 def main():

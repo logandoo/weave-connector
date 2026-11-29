@@ -4,6 +4,7 @@ Evidence: tests/evidence/daemon.log"""
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import os
 import shutil
@@ -18,12 +19,14 @@ from mcp.client.stdio import stdio_client
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PYTHON = os.path.join(ROOT, ".venv", "bin", "python")
 EVIDENCE = os.path.join(os.path.dirname(__file__), "evidence")
-# AF_UNIX paths are capped at 104 bytes on macOS/BSD: a deep repo path silently
-# degrades the server to in-process mode, so the daemon state dir stays short.
-# $TMPDIR on macOS is itself ~50 deep, hence the literal /tmp. Per-uid+pid keeps
-# concurrent runs apart.
+# AF_UNIX paths are capped at 103 bindable bytes on macOS/BSD: a deep repo path
+# silently degrades the server to in-process mode, so the daemon state dir stays
+# short ($TMPDIR on macOS is itself ~50 deep, hence the literal /tmp). mkdtemp is
+# 0700 and unpredictable — a guessable /tmp name would expose the test credentials
+# (the config is written 0644 before the daemon tightens the dir) and allow a
+# pre-creation race against the run's cleanup.
 _SHORT_TMP = "/tmp" if sys.platform == "darwin" else tempfile.gettempdir()
-STATE = os.path.join(_SHORT_TMP, f"wc-daemon-{os.getuid()}-{os.getpid()}")
+STATE = tempfile.mkdtemp(prefix="wc-daemon-", dir=_SHORT_TMP)
 SOCK = os.path.join(STATE, "daemon.sock")
 sys.path.insert(0, os.path.join(ROOT, "src"))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -99,10 +102,7 @@ class LiveServer:
         await self._cm.__aexit__(*exc)
 
 
-async def main() -> int:
-    if os.path.exists(STATE):
-        shutil.rmtree(STATE)
-    os.makedirs(STATE, exist_ok=True)
+async def _run() -> int:
     with open(os.path.join(STATE, "daemon_config.toml"), "w") as f:
         f.write('[profiles.local-test]\nhost = "127.0.0.1"\nport = 10022\n'
                 'username = "tester"\npassword = "secret"\naccept_unknown_host = true\n'
@@ -370,29 +370,35 @@ async def main() -> int:
         else:
             os.environ["WEAVE_CONNECTOR_DAEMON_SOCK"] = saved_sock
 
-    # the guard's constant must match what the OS actually binds (measured, not assumed)
+    # the guard's constant must not exceed what the OS actually binds. The usable
+    # budget is platform-specific (103 on macOS/BSD, 107 on Linux), so probe the
+    # real maximum instead of asserting a fixed failure length.
     import socket as _sock
     probe_dir = os.path.join(STATE, "probe")
     os.makedirs(probe_dir, exist_ok=True)
-    probe_res = {}
-    for _n in (wc_daemon.AF_UNIX_PATH_LIMIT, wc_daemon.AF_UNIX_PATH_LIMIT + 1):
-        _path = (probe_dir + "/" + "p" * max(0, _n - len(probe_dir) - 6) + ".sock")[:_n]
-        _s = _sock.socket(_sock.AF_UNIX, _sock.SOCK_STREAM)
+
+    def _binds(n):
+        path = (probe_dir + "/" + "p" * max(0, n - len(probe_dir) - 6) + ".sock")[:n]
+        s = _sock.socket(_sock.AF_UNIX, _sock.SOCK_STREAM)
         try:
-            _s.bind(_path)
-            probe_res[_n] = True
+            s.bind(path)
+            return True
         except OSError:
-            probe_res[_n] = False
+            return False
         finally:
-            _s.close()
-            try:
-                os.unlink(_path)
-            except OSError:
-                pass
+            s.close()
+            with contextlib.suppress(OSError):
+                os.unlink(path)
+
+    limit = wc_daemon.AF_UNIX_PATH_LIMIT
+    os_max = limit
+    while _binds(os_max + 1) and os_max < limit + 8:
+        os_max += 1
+    posixish = sys.platform.startswith(("darwin", "freebsd", "openbsd", "netbsd"))
     check("af_unix_limit_matches_os",
-          probe_res.get(wc_daemon.AF_UNIX_PATH_LIMIT) is True
-          and probe_res.get(wc_daemon.AF_UNIX_PATH_LIMIT + 1) is False,
-          f"limit={wc_daemon.AF_UNIX_PATH_LIMIT} bind_results={probe_res}")
+          _binds(limit) and limit <= os_max
+          and (_binds(limit + 1) is False if posixish else True),
+          f"limit={limit} os_max={os_max} platform={sys.platform}")
 
     # a refused daemon must be REPORTED to the agent, not silently degraded
     bad_env = daemon_env()
@@ -436,6 +442,26 @@ async def main() -> int:
         f.write(f"\nTOTAL {passed}/{len(RESULTS)} PASS\n")
     print(f"\nTOTAL {passed}/{len(RESULTS)} PASS")
     return 0 if passed == len(RESULTS) else 1
+
+
+async def _stop_daemon_quietly() -> None:
+    """Best effort: a daemon that outlives a failed run must not linger in /tmp.
+    Direct RPC — never ensure_daemon(), which would spawn one instead."""
+    from weave_connector.daemon import DaemonClient
+    with contextlib.suppress(Exception):
+        with open(os.path.join(STATE, "daemon.token")) as fh:
+            tok = fh.read().strip()
+        c = DaemonClient(SOCK, tok, "cleanup", "cleanup")
+        await asyncio.wait_for(c.call("daemon_stop"), timeout=5)
+        await c.close()
+
+
+async def main() -> int:
+    try:
+        return await _run()
+    finally:
+        await _stop_daemon_quietly()
+        shutil.rmtree(STATE, ignore_errors=True)
 
 
 if __name__ == "__main__":

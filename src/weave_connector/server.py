@@ -56,10 +56,18 @@ async def get_backend():
                 _backend_note = ""
             except Exception as exc:
                 _backend = _make_local()
-                _backend_note = scrub_text(
-                    f"{type(exc).__name__}: {exc}")[:300]
+                _backend_note = _refusal_note(exc)
         _backend_mode = mode
     return _backend
+
+
+def _refusal_note(exc: BaseException) -> str:
+    """Why the daemon was refused, with the remediation tail intact: a plain
+    [:N] slice cuts off exactly the actionable sentence on long paths."""
+    text = scrub_text(f"{type(exc).__name__}: {exc}")
+    if len(text) > 300:
+        text = text[:170] + " … " + text[-125:]
+    return text
 
 
 def _make_local():
