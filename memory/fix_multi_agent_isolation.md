@@ -51,6 +51,15 @@ sessions; `ssh_disconnect` killed other agents' sessions.
   still depends on. Same config = same trust domain; set
   `WEAVE_CONNECTOR_CLIENT` for strict per-agent identity.
 
+## Pitfall found by the public-copy run (v0.2.0)
+AF_UNIX paths are capped at **104 bytes on macOS/BSD**. The namespaced socket
+(`<state>/daemons/<16hex>/daemon.sock`) exceeded it in the deeper public copy, and every
+call silently fell back to a per-process in-process Manager — the daemon suite "passed"
+while daemon durability was gone. Now: `sock_path()` raises with the byte count, and
+`ssh_daemon_status` returns `{"daemon": false, "mode": "in-process", "reason": …}`.
+Keep test/daemon state dirs short (the suite uses `/tmp/wc-daemon-<uid>-<pid>`; macOS
+`$TMPDIR` is already ~50 deep, so `tempfile.gettempdir()` is NOT short enough).
+
 ## Operational notes
 - The old global daemon (pre-fix) at `~/.weave-connector/daemon.sock` is no
   longer reached by new clients; its sessions are stranded until the process
